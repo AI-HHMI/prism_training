@@ -6,20 +6,15 @@ from lsd.train.gp import AddLocalShapeDescriptor
 from funlib.geometry import Coordinate
 from prism_training.train.losses import WeightedMSELoss
 from prism_training.train.models import MtlsdModel
-from prism_training.train.nodes import (
-    Blur,
-    ChannelWiseIntensityAugment,
-    ExpandChannels,
-    ShuffleChannels,
-    SimpleDefectAugment,
-    ZeroChannels,
-)
+
+from prism_training.train.affs.nodes.visualize import SnapshotPNG
+from utils import ZarrSourceZYX
 
 logging.basicConfig(level=logging.INFO)
 # torch.backends.cudnn.benchmark = True
 
 
-def train(iterations, raw_dataset="raw", checkpoint_basename=""):
+def train(iterations, raw_dataset="img", checkpoint_basename=""):
     logging.info(
         f"training for {iterations} iterations using checkpoint base: {checkpoint_basename}"
     )
@@ -33,8 +28,8 @@ def train(iterations, raw_dataset="raw", checkpoint_basename=""):
     gt_affs_mask = gp.ArrayKey("GT_AFFS_MASK")
     affs_weights = gp.ArrayKey("AFFS_WEIGHTS")
     pred_affs = gp.ArrayKey("PRED_AFFS")
-    unlabelled = gp.ArrayKey("UNLABELLED")
-    dummy = gp.ArrayKey("DUMMY")
+    # unlabelled = gp.ArrayKey("UNLABELLED")
+    # dummy = gp.ArrayKey("DUMMY")
 
     neighborhood = np.array(
         [
@@ -50,7 +45,7 @@ def train(iterations, raw_dataset="raw", checkpoint_basename=""):
         ]
     )
 
-    in_channels = 18
+    in_channels = 1
     num_fmaps = 12
     fmap_inc_factor = 5
     ds_fact = [(1, 2, 2), (1, 2, 2), (2, 2, 2)]
@@ -68,7 +63,7 @@ def train(iterations, raw_dataset="raw", checkpoint_basename=""):
         kernel_size_up=ksu,
         constant_upsample=constant_upsample,
         num_affs=len(neighborhood),
-        num_fmaps_out=in_channels,
+        num_fmaps_out=num_fmaps,
     )
 
     for m in model.modules():
@@ -83,8 +78,7 @@ def train(iterations, raw_dataset="raw", checkpoint_basename=""):
         0
     ].shape[2:]
 
-    voxel_size = Coordinate((400, 168, 168))
-
+    voxel_size = Coordinate((20, 9, 9))
     input_size = Coordinate(input_shape) * voxel_size
     output_size = Coordinate(output_shape) * voxel_size
 
@@ -93,7 +87,7 @@ def train(iterations, raw_dataset="raw", checkpoint_basename=""):
     request = gp.BatchRequest()
     request.add(raw, input_size)
     request.add(labels, output_size)
-    request.add(unlabelled, output_size)
+    # request.add(unlabelled, output_size)
     request.add(gt_lsds, output_size)
     request.add(lsds_weights, output_size)
     request.add(pred_lsds, output_size)
@@ -102,88 +96,45 @@ def train(iterations, raw_dataset="raw", checkpoint_basename=""):
     request.add(affs_weights, output_size)
     request.add(pred_affs, output_size)
 
-    request.add(dummy, voxel_size * 2)
+    # request.add(dummy, voxel_size * 2)
 
     # assuming this was downloaded
-    sample = "../../data/instance/example_data.zarr"
+    sample = "/groups/troidl/home/troidlj/nisb/base/train/seed0/data.zarr"
 
-    source = gp.ZarrSource(
+    source = ZarrSourceZYX(
         sample,
         {
             raw: raw_dataset,
-            labels: "labels",
-            unlabelled: "unlabelled",
-            dummy: "unlabelled",
+            labels: "seg",
+            # unlabelled: "unlabelled",
+            # dummy: "unlabelled",
         },
-        {
-            raw: gp.ArraySpec(interpolatable=True),
-            labels: gp.ArraySpec(interpolatable=False),
-            unlabelled: gp.ArraySpec(interpolatable=False),
-            dummy: gp.ArraySpec(interpolatable=False),
-        },
+        voxel_size,
     )
-
-    source += gp.Pad(raw, None)
-    source += gp.Pad(labels, None)
-    source += gp.Pad(unlabelled, None)
+    # source += gp.Pad(raw, Coordinate(3, 3, 3))
+    # source += gp.Pad(labels, Coordinate(3, 3, 3))
+    # source += gp.Pad(unlabelled, None)
 
     source += gp.Normalize(raw)
 
-    source += gp.RandomLocation(mask=dummy, min_masked=1)
+    source += gp.RandomLocation()
 
     pipeline = source
 
-    pipeline += ExpandChannels(raw, num_channels=in_channels)
-
-    pipeline += ShuffleChannels(raw)
-
-    pipeline += gp.SimpleAugment(transpose_only=[1, 2])
-
-    pipeline += gp.DeformAugment(
-        control_point_spacing=Coordinate((10,) * 3) * voxel_size[1],
-        jitter_sigma=Coordinate(2, 2, 2) * voxel_size[1],
-        scale_interval=(0.5, 2.0),
-        rotate=True,
-        subsample=4,
-        p=0.7,
-    )
-
-    pipeline += Blur(raw, (0.3, 1.2), p=0.3)
-
-    pipeline += ChannelWiseIntensityAugment(
-        raw,
-        scale_min=0.9,
-        scale_max=1.2,
-        shift_min=-0.1,
-        shift_max=0.2,
-        clip=True,
-        p=0.8,
-    )
-
-    pipeline += SimpleDefectAugment(
-        raw,
-        prob_missing=0.1,
-        prob_low_contrast=0.1,
-        contrast_scale=0.5,
-        p=0.2,
-        axis=0,
-    )
-
-    pipeline += ZeroChannels(raw, num_channels=6, p=0.3)
 
     pipeline += AddLocalShapeDescriptor(
         labels,
         gt_lsds,
         lsds_mask=lsds_weights,
-        unlabelled=unlabelled,
+        # unlabelled=unlabelled,
         sigma=sigma,
-        downsample=2,
+        downsample=1,
     )
 
     pipeline += gp.AddAffinities(
         affinity_neighborhood=neighborhood,
         labels=labels,
-        unlabelled=unlabelled,
+        # unlabelled=unlabelled,
         affinities=gt_affs,
         affinities_mask=gt_affs_mask,
         dtype=np.float32,
@@ -193,7 +144,7 @@ def train(iterations, raw_dataset="raw", checkpoint_basename=""):
         gt_affs, affs_weights, mask=gt_affs_mask, slab=(3, -1, -1, -1)
     )
 
-    pipeline += gp.Stack(1)
+    pipeline += gp.Stack(7)
 
     pipeline += gp.PreCache(num_workers=10)
 
@@ -215,21 +166,17 @@ def train(iterations, raw_dataset="raw", checkpoint_basename=""):
         checkpoint_basename=checkpoint_basename,
     )
 
-    pipeline += gp.Squeeze([raw, labels, gt_lsds, gt_affs, pred_lsds, pred_affs])
+    # pipeline += gp.Squeeze([raw, labels, gt_lsds, gt_affs, pred_lsds, pred_affs])
 
-    pipeline += gp.Snapshot(
-        dataset_names={
-            raw: "raw",
-            labels: "labels",
-            unlabelled: "unlabelled",
-            gt_lsds: "gt_lsds",
-            affs_weights: "affs_weights",
-            pred_lsds: "pred_lsds",
-            gt_affs: "gt_affs",
-            pred_affs: "pred_affs",
+    pipeline += SnapshotPNG(
+        array_pairs={
+            "affs": (gt_affs, pred_affs),
+            "lsds": (gt_lsds, pred_lsds),
+            "weights": (affs_weights, lsds_weights),
         },
-        output_filename="batch_{iteration}.zarr",
-        every=500,
+        raw_key=raw,
+        output_dir="snapshots",
+        every=50,
     )
 
     pipeline += gp.PrintProfilingStats(every=100)
@@ -256,7 +203,7 @@ if __name__ == "__main__":
         "-d",
         "--dataset",
         type=str,
-        default="raw",
+        default="img",
         help="image dataset to input",
     )
 
